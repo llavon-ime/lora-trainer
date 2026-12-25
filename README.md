@@ -130,7 +130,7 @@ llavon-lora train \
   --train-data local-typing-tokens.jsonl \
   --output-dir output/ime-lora \
   --pad-token-id 0 \
-  --max-seq-length 384 \
+  --max-seq-length 4096 \
   --target-modules q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj \
   --rank 16 \
   --alpha 32 \
@@ -142,6 +142,10 @@ llavon-lora train \
   --dtype bfloat16 \
   --device cuda
 ```
+
+同一個 batch 的 `--batch-size` 筆樣本會依序以 first-fit 塞進長度不超過
+`--max-seq-length` 的列，樣本之間以文件遮罩隔開，位置編號各自從 0 開始；
+loss 位置與權重和一列一筆時相同，只是少了 padding。
 
 `--target-modules` 是必填，永遠不會從內建表推斷。支援的 projection 有
 `q_proj`、`k_proj`、`v_proj`、`o_proj`、`gate_proj`、`up_proj` 與
@@ -282,7 +286,13 @@ llavon-lora analyze-spectrum `
 量化型別使用固定版本的 `LLamaSharp.Backend.Cpu` NuGet 套件。
 
 完整詞彙仍由呼叫端擁有，必須透過 `--vocab-file` 提供；函式庫內不會編入任何
-詞彙或輸入法表。
+詞彙或輸入法表。詞彙檔可另外提供與 `tokens` 等長的 `token_types`（llama.cpp
+token type，1–6）與 `add_bos_token`；省略時依 token 文字推斷型別，且
+`add_bos_token` 為 `true`。
+
+checkpoint 設定 `tie_word_embeddings` 且沒有 `lm_head.weight` 時，GGUF 不寫入
+`output.weight`，由 llama.cpp 共用 `token_embd.weight`。`--context-length` 可覆寫
+寫入 GGUF 的 `llama.context_length`，預設為 `max_position_embeddings`。
 
 ```powershell
 llavon-lora export-gguf `
@@ -359,7 +369,7 @@ dotnet publish src/Llavon.Lora.Cli/Llavon.Lora.Cli.csproj \
 `fetch-libtorch-rocm.sh` 會下載 PyTorch 官方的 ROCm LibTorch
 （`2.10.0+rocm7.0`，ABI 與 TorchSharp 0.106 的 LibTorch 2.10 相符）到
 `~/.cache/llavon-lora`，共約 9.4 GB，內含 rocBLAS 與 hipBLASLt 的 kernel
-資料庫（不含 SDPA 使用的 aotriton 影像，本訓練器不使用 SDPA）。發佈時會把
+資料庫（不含 SDPA 使用的 aotriton 影像；ROCm 上的 SDPA 能否退回一般實作尚未驗證）。發佈時會把
 LibTorch 複製到輸出目錄（同一檔案系統會使用硬連結），因此產物約 9.5 GB，但
 執行時不需要額外參數；ROCm 的執行階段程式庫也一併內附，只需要顯示卡驅動程式。
 `TorchBackend=rocm-linux` 僅限 Linux。

@@ -6,7 +6,7 @@ using Llavon.Lora;
 return ProgramEntry.Run(args);
 
 internal static class ProgramEntry {
-    internal const int TrainerApiVersion = 2;
+    internal const int TrainerApiVersion = 3;
 
     private const string Help = """
         llavon-lora: token-level LoRA training for Hugging Face Llama checkpoints
@@ -81,6 +81,7 @@ internal static class ProgramEntry {
         GGUF export options:
           --adapter DIR                    Optional PEFT LoRA adapter to merge
           --outtype f16|f32                Unquantized GGUF type (default: f16)
+          --context-length N               GGUF context length (default: max_position_embeddings)
           --quantize TYPE                  In-process llama.cpp quantization, e.g. Q4_K_M
           --quantized-outfile FILE         Quantized GGUF output
           --quantization-threads N         Quantizer threads; 0 uses its default
@@ -432,7 +433,7 @@ internal static class ProgramEntry {
     private static int RunExportGguf(Arguments arguments) {
         arguments.Allow(
             "--model-config", "--model", "--vocab-file", "--adapter", "--outfile", "--outtype",
-            "--quantize", "--quantized-outfile", "--quantization-threads",
+            "--context-length", "--quantize", "--quantized-outfile", "--quantization-threads",
             "--expected-outfile-sha256", "--expected-quantized-sha256", "--force");
         TorchNativeLibraries.Initialize(null);
         var outputType = arguments.Value("--outtype", "f16") switch {
@@ -446,6 +447,9 @@ internal static class ProgramEntry {
             VocabularyPath = arguments.Required("--vocab-file"),
             AdapterDirectory = arguments.Optional("--adapter"),
             OutputPath = arguments.Required("--outfile"),
+            ContextLength = arguments.Optional("--context-length") is null
+                ? null
+                : arguments.Integer("--context-length", required: true),
             OutputType = outputType,
             QuantizationType = arguments.Optional("--quantize"),
             QuantizedOutputPath = arguments.Optional("--quantized-outfile"),

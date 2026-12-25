@@ -20,6 +20,7 @@ public sealed record GgufExportConfig {
     public required string VocabularyPath { get; init; }
     public string? AdapterDirectory { get; init; }
     public required string OutputPath { get; init; }
+    public long? ContextLength { get; init; }
     public GgufOutputType OutputType { get; init; } = GgufOutputType.Float16;
     public string? QuantizationType { get; init; }
     public string? QuantizedOutputPath { get; init; }
@@ -159,6 +160,8 @@ public static class GgufExporter {
         if (tokens.Count != modelConfig.VocabSize)
             throw new InvalidDataException(
                 $"vocab size mismatch: tokens={tokens.Count}, config={modelConfig.VocabSize}");
+        if (config.ContextLength is <= 0 || config.ContextLength > modelConfig.MaxPositionEmbeddings)
+            throw new ArgumentException("context length must be in [1, max_position_embeddings]");
 
         var weights = SafeTensors.LoadModel(config.ModelPath);
         try {
@@ -193,8 +196,8 @@ public static class GgufExporter {
             throw new IOException($"{outputPath} exists; pass --force to overwrite");
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
 
-        var metadata = BuildMetadata(export.OutputType, model, rawConfig, vocabulary, tokens);
-        var specs = BuildTensorSpecs(model);
+        var metadata = BuildMetadata(export, model, rawConfig, vocabulary, tokens);
+        var specs = BuildTensorSpecs(model, weights.ContainsKey("lm_head.weight"));
         foreach (var spec in specs)
             if (!weights.ContainsKey(spec.SourceName))
                 throw new InvalidDataException($"base checkpoint is missing tensor: {spec.SourceName}");
@@ -246,20 +249,14 @@ public static class GgufExporter {
     }
 
     private static List<MetadataEntry> BuildMetadata(
-        GgufOutputType outputType,
+        GgufExportConfig export,
         ModelConfig model,
         JsonElement rawConfig,
         JsonElement vocabulary,
         IReadOnlyList<string> tokens) {
-        var tokenTypes = new int[tokens.Count];
-        Array.Fill(tokenTypes, 1);
-        for (var index = 0; index < tokens.Count; ++index) {
-            var token = tokens[index];
-            if (token is "<PAD>" or "<BOS>" or "<EOS>" or "<UNK>")
-                tokenTypes[index] = 3;
-            else if (token.StartsWith('<') && token.EndsWith('>'))
-                tokenTypes[index] = 4;
-        }
+        var outputType = export.OutputType;
+        var tokenTypes = ReadTokenTypes(vocabulary, tokens.Count) ?? InferTokenTypes(tokens);
+        var addBosToken = !vocabulary.TryGetProperty("add_bos_token", out var addBos) || addBos.GetBoolean();
 
         var unknownToken = -1;
         for (var index = 0; index < tokens.Count; ++index)
@@ -274,7 +271,8 @@ public static class GgufExporter {
         return [
             new("general.architecture", GgufValueType.String, "llama"),
             new("general.file_type", GgufValueType.Uint32, outputType == GgufOutputType.Float16 ? 1u : 0u),
-            new("llama.context_length", GgufValueType.Uint32, checked((uint)model.MaxPositionEmbeddings)),
+            new("llama.context_length", GgufValueType.Uint32,
+                checked((uint)(export.ContextLength ?? model.MaxPositionEmbeddings))),
             new("llama.embedding_length", GgufValueType.Uint32, checked((uint)model.HiddenSize)),
             new("llama.feed_forward_length", GgufValueType.Uint32, checked((uint)model.IntermediateSize)),
             new("llama.block_count", GgufValueType.Uint32, checked((uint)model.NumHiddenLayers)),
@@ -294,11 +292,38 @@ public static class GgufExporter {
             new("tokenizer.ggml.eos_token_id", GgufValueType.Uint32, ReadUInt32(rawConfig, "eos_token_id", 2)),
             new("tokenizer.ggml.unknown_token_id", GgufValueType.Uint32, checked((uint)unknownToken)),
             new("tokenizer.ggml.padding_token_id", GgufValueType.Uint32, ReadUInt32(rawConfig, "pad_token_id", 0)),
-            new("tokenizer.ggml.add_bos_token", GgufValueType.Bool, true)
+            new("tokenizer.ggml.add_bos_token", GgufValueType.Bool, addBosToken)
         ];
     }
 
-    private static List<TensorSpec> BuildTensorSpecs(ModelConfig model) {
+    private static int[] InferTokenTypes(IReadOnlyList<string> tokens) {
+        var tokenTypes = new int[tokens.Count];
+        Array.Fill(tokenTypes, 1);
+        for (var index = 0; index < tokens.Count; ++index) {
+            var token = tokens[index];
+            if (token is "<PAD>" or "<BOS>" or "<EOS>" or "<UNK>")
+                tokenTypes[index] = 3;
+            else if (token.StartsWith('<') && token.EndsWith('>'))
+                tokenTypes[index] = 4;
+        }
+        return tokenTypes;
+    }
+
+    private static int[]? ReadTokenTypes(JsonElement vocabulary, int tokenCount) {
+        if (!vocabulary.TryGetProperty("token_types", out var value))
+            return null;
+        if (value.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("vocabulary token_types must be an array");
+        var tokenTypes = value.EnumerateArray().Select(item => item.GetInt32()).ToArray();
+        if (tokenTypes.Length != tokenCount)
+            throw new InvalidDataException(
+                $"vocabulary token_types count mismatch: types={tokenTypes.Length}, tokens={tokenCount}");
+        if (tokenTypes.Any(type => type is < 1 or > 6))
+            throw new InvalidDataException("vocabulary token_types contains an invalid llama.cpp token type");
+        return tokenTypes;
+    }
+
+    private static List<TensorSpec> BuildTensorSpecs(ModelConfig model, bool hasOutputHead) {
         var specs = new List<TensorSpec> {
             new("token_embd.weight", "model.embed_tokens.weight")
         };
@@ -318,7 +343,8 @@ public static class GgufExporter {
             specs.Add(new($"{target}.ffn_down.weight", $"{source}.mlp.down_proj.weight"));
         }
         specs.Add(new("output_norm.weight", "model.norm.weight", true));
-        specs.Add(new("output.weight", "lm_head.weight"));
+        if (hasOutputHead || !model.TieWordEmbeddings)
+            specs.Add(new("output.weight", "lm_head.weight"));
         return specs;
     }
 

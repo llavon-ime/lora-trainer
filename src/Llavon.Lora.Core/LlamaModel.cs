@@ -90,7 +90,24 @@ internal sealed class RmsNorm : Module<Tensor, Tensor> {
     }
 }
 
-internal sealed class LlamaAttention : Module<Tensor, Tensor, Tensor, Tensor> {
+public sealed record SequenceLayout(Tensor AttentionMask, Tensor Positions, Tensor Documents) : IDisposable {
+    public static SequenceLayout FromAttentionMask(Tensor attentionMask) {
+        var positions = attentionMask.to_type(ScalarType.Int64).cumsum(-1) - 1;
+        positions.clamp_min_(0);
+        return new SequenceLayout(attentionMask.alias(), positions,
+            torch.zeros_like(positions));
+    }
+
+    public void Dispose() {
+        AttentionMask.Dispose();
+        Positions.Dispose();
+        Documents.Dispose();
+    }
+}
+
+internal sealed record AttentionContext(Tensor Cosine, Tensor Sine, Tensor? Mask);
+
+internal sealed class LlamaAttention : Module<Tensor, AttentionContext, Tensor> {
     public LoraLinear q_proj;
     public LoraLinear k_proj;
     public LoraLinear v_proj;
@@ -98,14 +115,12 @@ internal sealed class LlamaAttention : Module<Tensor, Tensor, Tensor, Tensor> {
     private readonly long heads;
     private readonly long keyValueHeads;
     private readonly long headDimension;
-    private readonly double ropeTheta;
 
     public LlamaAttention(ModelConfig config, long rank, double alpha, double dropout, IReadOnlySet<string> targets)
         : base(nameof(LlamaAttention)) {
         heads = config.NumAttentionHeads;
         keyValueHeads = config.NumKeyValueHeads;
         headDimension = config.HeadDim;
-        ropeTheta = config.RopeTheta;
         q_proj = new LoraLinear(config.HiddenSize, heads * headDimension, rank, alpha, dropout,
             targets.Contains("q_proj"), config.AttentionBias);
         k_proj = new LoraLinear(config.HiddenSize, keyValueHeads * headDimension, rank, alpha, dropout,
@@ -117,13 +132,14 @@ internal sealed class LlamaAttention : Module<Tensor, Tensor, Tensor, Tensor> {
         RegisterComponents();
     }
 
-    public override Tensor forward(Tensor hidden, Tensor attentionMask, Tensor positions) {
+    public override Tensor forward(Tensor hidden, AttentionContext context) {
         var batch = hidden.shape[0];
         var sequence = hidden.shape[1];
         var query = q_proj.call(hidden).view(batch, sequence, heads, headDimension).transpose(1, 2);
         var key = k_proj.call(hidden).view(batch, sequence, keyValueHeads, headDimension).transpose(1, 2);
         var value = v_proj.call(hidden).view(batch, sequence, keyValueHeads, headDimension).transpose(1, 2);
-        (query, key) = ApplyRotary(query, key, positions);
+        query = Rotate(query, context);
+        key = Rotate(key, context);
 
         var groups = heads / keyValueHeads;
         if (groups != 1) {
@@ -131,35 +147,54 @@ internal sealed class LlamaAttention : Module<Tensor, Tensor, Tensor, Tensor> {
             value = value.repeat_interleave(groups, 1);
         }
 
-        var scores = torch.matmul(query, key.transpose(-2, -1)).to_type(ScalarType.Float32) /
-                     Math.Sqrt(headDimension);
-        var causal = torch.ones(sequence, sequence, dtype: ScalarType.Bool, device: hidden.device).triu(1);
-        scores.masked_fill_(causal.view(1, 1, sequence, sequence), -1.0e30);
-        var invalidKeys = attentionMask.logical_not().view(batch, 1, 1, sequence);
-        scores.masked_fill_(invalidKeys, -1.0e30);
-        var probabilities = torch.softmax(scores, -1).to_type(query.dtype);
-        var output = torch.matmul(probabilities, value)
+        var output = functional.scaled_dot_product_attention(
+                query, key, value, context.Mask, is_casual: context.Mask is null)
             .transpose(1, 2)
             .contiguous()
             .view(batch, sequence, heads * headDimension);
         return o_proj.call(output);
     }
 
-    private (Tensor Query, Tensor Key) ApplyRotary(Tensor query, Tensor key, Tensor positions) {
+    internal static AttentionContext CreateContext(
+        SequenceLayout layout, long headDimension, double ropeTheta, ScalarType dtype) {
         var half = headDimension / 2;
-        var exponents = torch.arange(half, dtype: ScalarType.Float32, device: query.device);
+        var exponents = torch.arange(half, dtype: ScalarType.Float32, device: layout.Positions.device);
         var inverseFrequency = (-Math.Log(ropeTheta) * exponents / half).exp();
-        var frequencies = positions.to_type(ScalarType.Float32).unsqueeze(-1) * inverseFrequency;
-        var cosine = frequencies.cos().unsqueeze(1).to_type(query.dtype);
-        var sine = frequencies.sin().unsqueeze(1).to_type(query.dtype);
+        var frequencies = layout.Positions.to_type(ScalarType.Float32).unsqueeze(-1) * inverseFrequency;
+        var cosine = frequencies.cos().unsqueeze(1).to_type(dtype);
+        var sine = frequencies.sin().unsqueeze(1).to_type(dtype);
+        return new AttentionContext(cosine, sine, CreateMask(layout));
+    }
 
-        Tensor Rotate(Tensor input) {
-            var first = input.slice(-1, 0, half, 1);
-            var second = input.slice(-1, half, half * 2, 1);
-            return torch.cat([first * cosine - second * sine, second * cosine + first * sine], -1);
+    private static Tensor? CreateMask(SequenceLayout layout) {
+        var attentionMask = layout.AttentionMask;
+        var sequence = attentionMask.shape[1];
+        using (var noGrad = torch.no_grad()) {
+            var paddingOnlyAtEnd = sequence < 2 ||
+                !attentionMask.narrow(1, 1, sequence - 1)
+                    .logical_and(attentionMask.narrow(1, 0, sequence - 1).logical_not())
+                    .any().item<bool>();
+            var singleDocument = !layout.Documents.ne(layout.Documents.select(1, 0).unsqueeze(1))
+                .logical_and(attentionMask).any().item<bool>();
+            if (paddingOnlyAtEnd && singleDocument && attentionMask.select(1, 0).all().item<bool>())
+                return null;
         }
+        var batch = attentionMask.shape[0];
+        var causal = torch.ones(sequence, sequence, dtype: ScalarType.Bool, device: attentionMask.device).tril();
+        var self = torch.eye(sequence, dtype: ScalarType.Bool, device: attentionMask.device);
+        var sameDocument = layout.Documents.unsqueeze(2).eq(layout.Documents.unsqueeze(1)).unsqueeze(1);
+        return causal.view(1, 1, sequence, sequence)
+            .logical_and(attentionMask.view(batch, 1, 1, sequence))
+            .logical_and(sameDocument)
+            .logical_or(self.view(1, 1, sequence, sequence));
+    }
 
-        return (Rotate(query), Rotate(key));
+    private Tensor Rotate(Tensor input, AttentionContext context) {
+        var half = headDimension / 2;
+        var first = input.slice(-1, 0, half, 1);
+        var second = input.slice(-1, half, half * 2, 1);
+        return torch.cat([first * context.Cosine - second * context.Sine,
+            second * context.Cosine + first * context.Sine], -1);
     }
 }
 
@@ -183,7 +218,7 @@ internal sealed class LlamaMlp : Module<Tensor, Tensor> {
         down_proj.call(gate_proj.call(input).silu() * up_proj.call(input));
 }
 
-internal sealed class LlamaDecoderLayer : Module<Tensor, Tensor, Tensor, Tensor> {
+internal sealed class LlamaDecoderLayer : Module<Tensor, AttentionContext, Tensor> {
     public LlamaAttention self_attn;
     public LlamaMlp mlp;
     public RmsNorm input_layernorm;
@@ -202,8 +237,8 @@ internal sealed class LlamaDecoderLayer : Module<Tensor, Tensor, Tensor, Tensor>
         RegisterComponents();
     }
 
-    public override Tensor forward(Tensor input, Tensor attentionMask, Tensor positions) {
-        var hidden = input + self_attn.call(input_layernorm.call(input), attentionMask, positions);
+    public override Tensor forward(Tensor input, AttentionContext context) {
+        var hidden = input + self_attn.call(input_layernorm.call(input), context);
         return hidden + mlp.call(post_attention_layernorm.call(hidden));
     }
 }
@@ -242,14 +277,24 @@ public sealed class LlamaForCausalLm : Module<Tensor, Tensor, Tensor> {
         RegisterComponents();
     }
 
-    public override Tensor forward(Tensor inputIds, Tensor attentionMask) {
-        var hidden = embed_tokens.call(inputIds);
-        var positions = attentionMask.to_type(ScalarType.Int64).cumsum(-1) - 1;
-        positions.clamp_min_(0);
-        foreach (var layer in layers)
-            hidden = layer.call(hidden, attentionMask, positions);
-        return lm_head.call(norm.call(hidden));
+    public override Tensor forward(Tensor inputIds, Tensor attentionMask) =>
+        ProjectVocabulary(HiddenStates(inputIds, attentionMask));
+
+    public Tensor HiddenStates(Tensor inputIds, Tensor attentionMask) {
+        using var layout = SequenceLayout.FromAttentionMask(attentionMask);
+        return HiddenStates(inputIds, layout);
     }
+
+    public Tensor HiddenStates(Tensor inputIds, SequenceLayout layout) {
+        var hidden = embed_tokens.call(inputIds);
+        var context = LlamaAttention.CreateContext(
+            layout, config.HeadDim, config.RopeTheta, hidden.dtype);
+        foreach (var layer in layers)
+            hidden = layer.call(hidden, context);
+        return norm.call(hidden);
+    }
+
+    public Tensor ProjectVocabulary(Tensor hidden) => lm_head.call(hidden);
 
     public void LoadBaseWeights(string modelPath) {
         var tensors = SafeTensors.LoadModel(modelPath);

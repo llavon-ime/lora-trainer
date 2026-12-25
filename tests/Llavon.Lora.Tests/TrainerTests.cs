@@ -87,7 +87,7 @@ public sealed class TrainerTests {
             Assert.Equal(3, Trainer.CountIncorrectPredictions(logits, batch));
             var incorrect = Trainer.FindIncorrectPredictionPositions(logits, batch);
             Assert.Equal(new[] { false, true, true, false, false, false }, incorrect[0]);
-            Assert.Equal(new[] { false, true, false, false, false, false }, incorrect[1]);
+            Assert.Equal(new[] { false, true }, incorrect[1]);
 
             loss.backward();
             using var gradient = logits.grad;
@@ -140,7 +140,8 @@ public sealed class TrainerTests {
             Labels = torch.tensor(new long[,] { { -100, 1 } }),
             LossWeights = torch.tensor(new float[,] { { 0, 1 } }),
             AttentionMask = torch.tensor(new bool[,] { { true, true } }),
-            CandidateMasks = new List<IReadOnlyList<long[]?>> { new long[]?[] { null, [1, 2] } }
+            CandidateMasks = new List<IReadOnlyList<long[]?>> { new long[]?[] { null, [1, 2] } },
+            Placements = [new(0, 0, 2)]
         };
         using var logits = torch.zeros(1, 2, 4, dtype: ScalarType.Float32);
         logits[0, 0, 1] = 2;
@@ -158,7 +159,8 @@ public sealed class TrainerTests {
             AttentionMask = torch.tensor(new bool[,] { { true, true, true } }),
             CandidateMasks = new List<IReadOnlyList<long[]?>> {
                 new long[]?[] { null, [1, 3], [2, 4] }
-            }
+            },
+            Placements = [new(0, 0, 3)]
         };
         using var logits = torch.zeros(1, 3, 5, dtype: ScalarType.Float32);
         logits[0, 0, 1] = 2;
@@ -181,7 +183,8 @@ public sealed class TrainerTests {
             CandidateMasks = new List<IReadOnlyList<long[]?>> {
                 new long[]?[] { null, [1, 3] },
                 new long[]?[] { null, [2, 4] }
-            }
+            },
+            Placements = [new(0, 0, 2), new(1, 0, 2)]
         };
         using var logits = torch.zeros(2, 2, 5, dtype: ScalarType.Float32);
         logits[0, 0, 1] = 2;
@@ -287,7 +290,8 @@ public sealed class TrainerTests {
             CandidateMasks = new List<IReadOnlyList<long[]?>> {
                 new long[]?[] { null, [1, 2], null },
                 new long[]?[] { null, [0, 2, 3], [0] }
-            }
+            },
+            Placements = [new(0, 0, 3), new(1, 0, 3)]
         };
         using var logits = torch.zeros(2, 3, 4, dtype: ScalarType.Float32);
         logits[0, 0, 1] = 2;

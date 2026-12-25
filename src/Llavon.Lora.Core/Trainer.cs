@@ -28,46 +28,48 @@ public static class Trainer {
     internal static bool[][] FindIncorrectPredictionPositions(Tensor logits, TrainingBatch batch) =>
         EvaluatePredictions(logits, batch).IncorrectPositions;
 
-    private static (
-        long IncorrectPredictions,
-        bool[][] IncorrectPositions) EvaluatePredictions(
+    private static (long IncorrectPredictions, bool[][] IncorrectPositions) EvaluatePredictions(
         Tensor logits,
         TrainingBatch batch) {
         if (logits.dim() != 3 || logits.shape[0] != batch.Labels.shape[0] ||
             logits.shape[1] != batch.Labels.shape[1])
             throw new ArgumentException("logits and labels shapes do not match");
+        var positions = LossPositions.Collect(batch);
+        if (positions.Count == 0)
+            return (0, positions.EmptyIncorrectPositions());
+        using var scope = torch.NewDisposeScope();
+        return EvaluatePositions(SelectPositionLogits(logits, positions), positions);
+    }
 
-        long incorrectPredictions = 0;
-        var incorrectPositions = batch.CandidateMasks
-            .Select(row => new bool[row.Count])
-            .ToArray();
-        for (var row = 0; row < batch.CandidateMasks.Count; ++row) {
-            for (var position = 1; position < batch.CandidateMasks[row].Count; ++position) {
-                using var labelTensor = batch.Labels[row, position];
-                using var weightTensor = batch.LossWeights[row, position];
-                using var attentionTensor = batch.AttentionMask[row, position];
-                var expected = labelTensor.item<long>();
-                if (expected == -100 || weightTensor.item<float>() <= 0 ||
-                    !attentionTensor.item<bool>())
-                    continue;
-
-                using var positionLogits = logits[row, position - 1];
-                long predicted;
-                if (batch.CandidateMasks[row][position] is { } candidates) {
-                    using var ids = torch.tensor(
-                        candidates, dtype: ScalarType.Int64, device: logits.device);
-                    using var candidateLogits = positionLogits.index_select(0, ids);
-                    using var selected = candidateLogits.argmax();
-                    predicted = candidates[selected.item<long>()];
-                } else {
-                    using var selected = positionLogits.argmax();
-                    predicted = selected.item<long>();
-                }
-                if (predicted == expected)
-                    continue;
-                ++incorrectPredictions;
-                incorrectPositions[row][position] = true;
+    private static (long IncorrectPredictions, bool[][] IncorrectPositions) EvaluatePositions(
+        Tensor positionLogits,
+        LossPositions positions) {
+        var predicted = new long[positions.Count];
+        using (var scope = torch.NewDisposeScope()) {
+            var candidateRows = positions.CandidateRows();
+            if (candidateRows.Length != 0) {
+                var (logits, ids) = CandidateLogits(positionLogits, positions, candidateRows);
+                var chosen = ids.gather(1, logits.argmax(1, keepdim: true)).squeeze(1)
+                    .cpu().data<long>().ToArray();
+                for (var index = 0; index < candidateRows.Length; ++index)
+                    predicted[candidateRows[index]] = chosen[index];
             }
+            var fullRows = positions.FullVocabularyRows();
+            if (fullRows.Length != 0) {
+                var rows = torch.tensor(fullRows, dtype: ScalarType.Int64, device: positionLogits.device);
+                var chosen = positionLogits.index_select(0, rows).argmax(1).cpu().data<long>().ToArray();
+                for (var index = 0; index < fullRows.Length; ++index)
+                    predicted[fullRows[index]] = chosen[index];
+            }
+        }
+
+        var incorrectPositions = positions.EmptyIncorrectPositions();
+        long incorrectPredictions = 0;
+        for (var index = 0; index < positions.Count; ++index) {
+            if (predicted[index] == positions.Labels[index])
+                continue;
+            ++incorrectPredictions;
+            incorrectPositions[positions.Samples[index]][positions.SamplePositions[index]] = true;
         }
         return (incorrectPredictions, incorrectPositions);
     }
@@ -85,145 +87,160 @@ public static class Trainer {
         if (batch.AttentionMask.shape[0] != logits.shape[0] || batch.AttentionMask.shape[1] != logits.shape[1] ||
             batch.LossWeights.shape[0] != logits.shape[0] || batch.LossWeights.shape[1] != logits.shape[1] ||
             batch.CandidateMasks.Count != logits.shape[0] ||
-            batch.CandidateMasks.Any(row => row.Count != logits.shape[1]))
+            batch.CandidateMasks.Any(row => row.Count != logits.shape[1]) ||
+            batch.Placements.Any(placement => placement.Row >= logits.shape[0] ||
+                placement.Offset + placement.Length > logits.shape[1]))
             throw new ArgumentException("batch fields do not have matching shapes");
 
-        var shiftedLength = logits.shape[1] - 1;
-        if (shiftedLength <= 0)
-            return logits.sum() * 0;
+        var positions = LossPositions.Collect(batch);
+        return positions.Count == 0
+            ? logits.sum() * 0
+            : PositionLoss(SelectPositionLogits(logits, positions), positions);
+    }
 
-        var vocabularySize = logits.shape[2];
-        var candidateRows = new List<long>();
-        var candidateLists = new List<long[]>();
-        var fullVocabularyRows = new List<long>();
-        for (var row = 0; row < batch.CandidateMasks.Count; ++row) {
-            for (var position = 1; position < batch.CandidateMasks[row].Count; ++position) {
-                var flatRow = row * shiftedLength + position - 1;
-                var candidates = batch.CandidateMasks[row][position];
-                if (candidates is null) {
-                    fullVocabularyRows.Add(flatRow);
-                } else {
-                    candidateRows.Add(flatRow);
-                    candidateLists.Add(candidates);
-                }
+    private static Tensor SelectPositionLogits(Tensor logits, LossPositions positions) {
+        var indices = torch.tensor(positions.FlatIndices, dtype: ScalarType.Int64, device: logits.device);
+        return logits.reshape(-1, logits.shape[2]).index_select(0, indices);
+    }
+
+    private static Tensor PositionLoss(Tensor positionLogits, LossPositions positions) {
+        var device = positionLogits.device;
+        var numerators = new List<Tensor>(2);
+        var candidateRows = positions.CandidateRows();
+        if (candidateRows.Length != 0) {
+            var (logits, _) = CandidateLogits(positionLogits, positions, candidateRows);
+            var targets = TargetLogits(positionLogits, positions, candidateRows);
+            numerators.Add(((logits.logsumexp(1) - targets) * RowWeights(positions, candidateRows, device)).sum());
+        }
+        var fullRows = positions.FullVocabularyRows();
+        if (fullRows.Length != 0) {
+            var rows = torch.tensor(fullRows, dtype: ScalarType.Int64, device: device);
+            var logits = positionLogits.index_select(0, rows).to_type(ScalarType.Float32);
+            var targets = TargetLogits(positionLogits, positions, fullRows);
+            numerators.Add(((logits.logsumexp(1) - targets) * RowWeights(positions, fullRows, device)).sum());
+        }
+        var totalWeight = positions.Weights.Sum(weight => (double)weight);
+        return torch.stack(numerators).sum() / totalWeight;
+    }
+
+    private static Tensor TargetLogits(Tensor positionLogits, LossPositions positions, long[] rows) {
+        var device = positionLogits.device;
+        var rowTensor = torch.tensor(rows, dtype: ScalarType.Int64, device: device);
+        var labels = torch.tensor(rows.Select(row => positions.Labels[row]).ToArray(),
+            dtype: ScalarType.Int64, device: device);
+        return positionLogits.index_select(0, rowTensor).gather(1, labels.unsqueeze(1)).squeeze(1)
+            .to_type(ScalarType.Float32);
+    }
+
+    private static Tensor RowWeights(LossPositions positions, long[] rows, Device device) =>
+        torch.tensor(rows.Select(row => positions.Weights[row]).ToArray(), dtype: ScalarType.Float32, device: device);
+
+    private static (Tensor Logits, Tensor Ids) CandidateLogits(
+        Tensor positionLogits,
+        LossPositions positions,
+        IReadOnlyList<long> candidateRows) {
+        var maximumCandidates = candidateRows.Max(row => positions.Candidates[row]!.Length);
+        var candidateIds = new long[candidateRows.Count, maximumCandidates];
+        var padding = new bool[candidateRows.Count, maximumCandidates];
+        for (var index = 0; index < candidateRows.Count; ++index) {
+            var candidates = positions.Candidates[candidateRows[index]]!;
+            for (var column = 0; column < maximumCandidates; ++column) {
+                candidateIds[index, column] = candidates[Math.Min(column, candidates.Length - 1)];
+                padding[index, column] = column >= candidates.Length;
             }
         }
-
-        var flatLogits = logits.narrow(1, 0, shiftedLength).reshape(-1, vocabularySize);
-        var flatLabels = batch.Labels.narrow(1, 1, shiftedLength).reshape(-1).to(logits.device);
-        var flatWeights = batch.LossWeights.narrow(1, 1, shiftedLength).reshape(-1)
-            .to(logits.device).to_type(ScalarType.Float32);
-        var flatAttention = batch.AttentionMask.narrow(1, 1, shiftedLength).reshape(-1).to(logits.device);
-        var numerators = new List<Tensor>(2);
-        var denominators = new List<Tensor>(2);
-
-        AddCandidateLoss(
-            flatLogits,
-            flatLabels,
-            flatWeights,
-            flatAttention,
-            candidateRows,
-            candidateLists,
-            vocabularySize,
-            numerators,
-            denominators);
-        AddFullVocabularyLoss(
-            flatLogits,
-            flatLabels,
-            flatWeights,
-            flatAttention,
-            fullVocabularyRows,
-            numerators,
-            denominators);
-
-        return numerators.Count == 0
-            ? logits.sum() * 0
-            : torch.stack(numerators).sum() / torch.stack(denominators).sum();
+        var device = positionLogits.device;
+        var rows = torch.tensor(candidateRows.ToArray(), dtype: ScalarType.Int64, device: device);
+        var ids = torch.tensor(candidateIds, dtype: ScalarType.Int64, device: device);
+        var logits = positionLogits.index_select(0, rows).gather(1, ids)
+            .to_type(ScalarType.Float32)
+            .masked_fill(torch.tensor(padding, dtype: ScalarType.Bool, device: device), float.NegativeInfinity);
+        return (logits, ids);
     }
 
-    private static void AddCandidateLoss(
-        Tensor flatLogits,
-        Tensor flatLabels,
-        Tensor flatWeights,
-        Tensor flatAttention,
-        IReadOnlyList<long> rows,
-        IReadOnlyList<long[]> candidateLists,
-        long vocabularySize,
-        ICollection<Tensor> numerators,
-        ICollection<Tensor> denominators) {
-        if (rows.Count == 0)
-            return;
+    private sealed class LossPositions {
+        public required long[] FlatIndices { get; init; }
+        public required int[] Samples { get; init; }
+        public required int[] SamplePositions { get; init; }
+        public required long[] Labels { get; init; }
+        public required float[] Weights { get; init; }
+        public required long[]?[] Candidates { get; init; }
+        public required int[] SampleLengths { get; init; }
+        public int Count => Labels.Length;
 
-        var maximumCandidates = candidateLists.Max(candidates => candidates.Length);
-        var candidateIds = new long[rows.Count, maximumCandidates];
-        var padding = new bool[rows.Count, maximumCandidates];
-        for (var row = 0; row < candidateLists.Count; ++row) {
-            var candidates = candidateLists[row];
-            for (var column = 0; column < candidates.Length; ++column)
-                candidateIds[row, column] = candidates[column];
-            for (var column = candidates.Length; column < maximumCandidates; ++column)
-                padding[row, column] = true;
+        public static LossPositions Collect(TrainingBatch batch) {
+            var sequence = (int)batch.Labels.shape[1];
+            var labels = batch.Labels.cpu().data<long>().ToArray();
+            var weights = batch.LossWeights.cpu().to_type(ScalarType.Float32).data<float>().ToArray();
+            var attention = batch.AttentionMask.cpu().data<bool>().ToArray();
+            var flat = new List<long>();
+            var selectedSamples = new List<int>();
+            var selectedPositions = new List<int>();
+            var selectedLabels = new List<long>();
+            var selectedWeights = new List<float>();
+            var selectedCandidates = new List<long[]?>();
+            for (var sample = 0; sample < batch.Placements.Count; ++sample) {
+                var (row, offset, length) = batch.Placements[sample];
+                for (var position = 1; position < length; ++position) {
+                    var column = offset + position;
+                    var index = (long)row * sequence + column;
+                    if (labels[index] == -100 || weights[index] <= 0 || !attention[index])
+                        continue;
+                    flat.Add(index - 1);
+                    selectedSamples.Add(sample);
+                    selectedPositions.Add(position);
+                    selectedLabels.Add(labels[index]);
+                    selectedWeights.Add(weights[index]);
+                    selectedCandidates.Add(batch.CandidateMasks[row][column]);
+                }
+            }
+            return new LossPositions {
+                FlatIndices = [.. flat],
+                Samples = [.. selectedSamples],
+                SamplePositions = [.. selectedPositions],
+                Labels = [.. selectedLabels],
+                Weights = [.. selectedWeights],
+                Candidates = [.. selectedCandidates],
+                SampleLengths = batch.Placements.Select(placement => placement.Length).ToArray()
+            };
         }
 
-        var rowIndices = torch.tensor(rows.ToArray(), dtype: ScalarType.Int64, device: flatLogits.device);
-        var labels = flatLabels.index_select(0, rowIndices);
-        var weights = flatWeights.index_select(0, rowIndices);
-        var attention = flatAttention.index_select(0, rowIndices);
-        var valid = labels.ne(-100).logical_and(weights.gt(0)).logical_and(attention);
-        var validIndices = valid.nonzero().flatten();
-        if (validIndices.numel() == 0)
-            return;
+        public long[] CandidateRows() =>
+            Enumerable.Range(0, Count).Where(index => Candidates[index] is not null).Select(index => (long)index).ToArray();
 
-        var validRows = rowIndices.index_select(0, validIndices);
-        var validLabels = labels.index_select(0, validIndices);
-        var validWeights = weights.index_select(0, validIndices);
-        var ids = torch.tensor(candidateIds, dtype: ScalarType.Int64, device: flatLogits.device)
-            .index_select(0, validIndices);
-        var paddingMask = torch.tensor(padding, dtype: ScalarType.Bool, device: flatLogits.device)
-            .index_select(0, validIndices);
-        var linearIndices = validRows.unsqueeze(1) * vocabularySize + ids;
-        var selectedLogits = flatLogits.reshape(-1)
-            .index_select(0, linearIndices.reshape(-1))
-            .reshape(validRows.shape[0], maximumCandidates)
-            .to_type(ScalarType.Float32)
-            .masked_fill(paddingMask, float.NegativeInfinity);
-        var targetIndices = validRows * vocabularySize + validLabels;
-        var targetLogits = flatLogits.reshape(-1).index_select(0, targetIndices).to_type(ScalarType.Float32);
-        var losses = selectedLogits.logsumexp(1) - targetLogits;
+        public long[] FullVocabularyRows() =>
+            Enumerable.Range(0, Count).Where(index => Candidates[index] is null).Select(index => (long)index).ToArray();
 
-        numerators.Add((losses * validWeights).sum());
-        denominators.Add(validWeights.sum());
+        public bool[][] EmptyIncorrectPositions() =>
+            SampleLengths.Select(length => new bool[length]).ToArray();
+
+        public Tensor SelectHidden(Tensor hidden) {
+            var indices = torch.tensor(FlatIndices, dtype: ScalarType.Int64, device: hidden.device);
+            return hidden.reshape(-1, hidden.shape[2]).index_select(0, indices);
+        }
     }
 
-    private static void AddFullVocabularyLoss(
-        Tensor flatLogits,
-        Tensor flatLabels,
-        Tensor flatWeights,
-        Tensor flatAttention,
-        IReadOnlyList<long> rows,
-        ICollection<Tensor> numerators,
-        ICollection<Tensor> denominators) {
-        if (rows.Count == 0)
-            return;
+    private static Tensor TrainingLoss(LlamaForCausalLm model, TrainingBatch batch, Device device) {
+        using var deviceTokens = batch.Tokens.to(device);
+        using var layout = batch.Layout(device);
+        var hidden = model.HiddenStates(deviceTokens, layout);
+        var positions = LossPositions.Collect(batch);
+        return positions.Count == 0
+            ? hidden.sum() * 0
+            : PositionLoss(model.ProjectVocabulary(positions.SelectHidden(hidden)), positions);
+    }
 
-        var rowIndices = torch.tensor(rows.ToArray(), dtype: ScalarType.Int64, device: flatLogits.device);
-        var labels = flatLabels.index_select(0, rowIndices);
-        var weights = flatWeights.index_select(0, rowIndices);
-        var attention = flatAttention.index_select(0, rowIndices);
-        var valid = labels.ne(-100).logical_and(weights.gt(0)).logical_and(attention);
-        var validIndices = valid.nonzero().flatten();
-        if (validIndices.numel() == 0)
-            return;
-
-        var validRows = rowIndices.index_select(0, validIndices);
-        var validLabels = labels.index_select(0, validIndices);
-        var validWeights = weights.index_select(0, validIndices);
-        var selectedLogits = flatLogits.index_select(0, validRows).to_type(ScalarType.Float32);
-        var targetLogits = selectedLogits.gather(1, validLabels.unsqueeze(1)).squeeze(1);
-        var losses = selectedLogits.logsumexp(1) - targetLogits;
-
-        numerators.Add((losses * validWeights).sum());
-        denominators.Add(validWeights.sum());
+    private static bool[][] IncorrectPredictionPositions(
+        LlamaForCausalLm model, TrainingBatch batch, Device device) {
+        var positions = LossPositions.Collect(batch);
+        if (positions.Count == 0)
+            return positions.EmptyIncorrectPositions();
+        using var scope = torch.NewDisposeScope();
+        using var deviceTokens = batch.Tokens.to(device);
+        using var layout = batch.Layout(device);
+        var hidden = model.HiddenStates(deviceTokens, layout);
+        return EvaluatePositions(model.ProjectVocabulary(positions.SelectHidden(hidden)), positions)
+            .IncorrectPositions;
     }
 
     public static void Train(TrainConfig config) {
@@ -302,7 +319,7 @@ public static class Trainer {
             config.TrainUntilRemembered, config.OnlyTrainIncorrect);
         if (trainingMode.ValidatesEveryEpoch) {
             incorrectPositions = FindIncorrectPredictionPositions(
-                model, samples, config.BatchSize, config.PadTokenId, device, 0);
+                model, samples, config.BatchSize, config.PadTokenId, config.MaxSequenceLength, device, 0);
             var incorrect = CountIncorrectSamples(incorrectPositions);
             remembered = incorrect == 0;
             WriteValidationResult(config, remembered, incorrect, 0);
@@ -321,17 +338,15 @@ public static class Trainer {
             for (var begin = 0; begin < epochOrder.Length && globalStep < totalSteps; begin += config.BatchSize) {
                 var end = Math.Min(epochOrder.Length, begin + config.BatchSize);
                 var indices = epochOrder[begin..end];
-                using var batch = Dataset.MakeBatch(
+                using var batch = Dataset.MakePackedBatch(
                     samples,
                     indices,
                     config.PadTokenId,
+                    config.MaxSequenceLength,
                     trainingMode.MasksCorrectPositions ? incorrectPositions : null);
                 double lossValue;
                 using (var scope = torch.NewDisposeScope()) {
-                    using var deviceTokens = batch.Tokens.to(device);
-                    using var deviceAttention = batch.AttentionMask.to(device);
-                    var logits = model.call(deviceTokens, deviceAttention);
-                    var loss = CandidateConstrainedLoss(logits, batch);
+                    var loss = TrainingLoss(model, batch, device);
                     lossValue = loss.item<float>();
                     loss.backward();
                 }
@@ -369,7 +384,7 @@ public static class Trainer {
 
             if (trainingMode.ValidatesEveryEpoch) {
                 incorrectPositions = FindIncorrectPredictionPositions(
-                    model, samples, config.BatchSize, config.PadTokenId, device, epoch + 1);
+                    model, samples, config.BatchSize, config.PadTokenId, config.MaxSequenceLength, device, epoch + 1);
                 var incorrect = CountIncorrectSamples(incorrectPositions);
                 remembered = incorrect == 0;
                 WriteValidationResult(config, remembered, incorrect, epoch + 1);
@@ -391,6 +406,7 @@ public static class Trainer {
         IReadOnlyList<TrainingSample> samples,
         int batchSize,
         long padTokenId,
+        long rowCapacity,
         Device device,
         long epoch) {
         model.eval();
@@ -403,13 +419,10 @@ public static class Trainer {
             for (var begin = 0; begin < samples.Count; begin += batchSize) {
                 var end = Math.Min(samples.Count, begin + batchSize);
                 var indices = Enumerable.Range(begin, end - begin).ToArray();
-                using var batch = Dataset.MakeBatch(samples, indices, padTokenId);
-                using var deviceTokens = batch.Tokens.to(device);
-                using var deviceAttention = batch.AttentionMask.to(device);
-                using var logits = model.call(deviceTokens, deviceAttention);
-                var batchIncorrect = FindIncorrectPredictionPositions(logits, batch);
-                for (var row = 0; row < batchIncorrect.Length; ++row)
-                    Array.Copy(batchIncorrect[row], incorrect[begin + row], batchIncorrect[row].Length);
+                using var batch = Dataset.MakePackedBatch(samples, indices, padTokenId, rowCapacity);
+                var batchIncorrect = IncorrectPredictionPositions(model, batch, device);
+                for (var sample = 0; sample < batchIncorrect.Length; ++sample)
+                    incorrect[begin + sample] = batchIncorrect[sample];
                 Console.WriteLine($"validating={end}/{samples.Count} epoch={epoch}");
             }
             return incorrect;

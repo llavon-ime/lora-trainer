@@ -12,12 +12,42 @@ public sealed record TrainingSample(
     bool[] AttentionMask,
     IReadOnlyList<long[]?> CandidateMasks);
 
+public readonly record struct SamplePlacement(int Row, int Offset, int Length);
+
 public sealed class TrainingBatch : IDisposable {
     public required Tensor Tokens { get; init; }
     public required Tensor Labels { get; init; }
     public required Tensor LossWeights { get; init; }
     public required Tensor AttentionMask { get; init; }
     public required IReadOnlyList<IReadOnlyList<long[]?>> CandidateMasks { get; init; }
+    public required IReadOnlyList<SamplePlacement> Placements { get; init; }
+
+    public SequenceLayout Layout(Device device) {
+        var rows = Tokens.shape[0];
+        var sequence = Tokens.shape[1];
+        var attention = AttentionMask.cpu().data<bool>().ToArray();
+        var positions = new long[rows, sequence];
+        var documents = new long[rows, sequence];
+        for (var row = 0; row < rows; ++row)
+            for (var position = 0; position < sequence; ++position)
+                documents[row, position] = -1;
+        var documentsInRow = new int[rows];
+        foreach (var placement in Placements) {
+            var document = documentsInRow[placement.Row]++;
+            long position = -1;
+            for (var offset = 0; offset < placement.Length; ++offset) {
+                var column = placement.Offset + offset;
+                if (attention[placement.Row * sequence + column])
+                    ++position;
+                positions[placement.Row, column] = Math.Max(position, 0);
+                documents[placement.Row, column] = document;
+            }
+        }
+        return new SequenceLayout(
+            AttentionMask.to(device),
+            torch.tensor(positions, dtype: ScalarType.Int64, device: device),
+            torch.tensor(documents, dtype: ScalarType.Int64, device: device));
+    }
 
     public void Dispose() {
         Tokens.Dispose();
@@ -86,40 +116,82 @@ public static class Dataset {
         IReadOnlyList<bool[]>? includedLossPositions = null) {
         if (indices.Count == 0)
             throw new ArgumentException("cannot create an empty batch", nameof(indices));
+        var placements = indices
+            .Select((index, row) => new SamplePlacement(row, 0, samples[index].Tokens.Length))
+            .ToArray();
+        return Assemble(samples, indices, placements, padTokenId, includedLossPositions);
+    }
+
+    public static TrainingBatch MakePackedBatch(
+        IReadOnlyList<TrainingSample> samples,
+        IReadOnlyList<int> indices,
+        long padTokenId,
+        long rowCapacity,
+        IReadOnlyList<bool[]>? includedLossPositions = null) {
+        if (indices.Count == 0)
+            throw new ArgumentException("cannot create an empty batch", nameof(indices));
+        var rowLengths = new List<int>();
+        var placements = new SamplePlacement[indices.Count];
+        for (var order = 0; order < indices.Count; ++order) {
+            var length = samples[indices[order]].Tokens.Length;
+            if (length > rowCapacity)
+                throw new ArgumentException("sample is longer than the row capacity", nameof(rowCapacity));
+            var row = rowLengths.FindIndex(used => used + length <= rowCapacity);
+            if (row < 0) {
+                row = rowLengths.Count;
+                rowLengths.Add(0);
+            }
+            placements[order] = new SamplePlacement(row, rowLengths[row], length);
+            rowLengths[row] += length;
+        }
+        return Assemble(samples, indices, placements, padTokenId, includedLossPositions);
+    }
+
+    private static TrainingBatch Assemble(
+        IReadOnlyList<TrainingSample> samples,
+        IReadOnlyList<int> indices,
+        IReadOnlyList<SamplePlacement> placements,
+        long padTokenId,
+        IReadOnlyList<bool[]>? includedLossPositions) {
         if (includedLossPositions is not null && includedLossPositions.Count != samples.Count)
             throw new ArgumentException(
                 "loss position masks must match the sample count", nameof(includedLossPositions));
 
-        var sequenceLength = indices.Max(index => samples[index].Tokens.Length);
-        var tokens = new long[indices.Count, sequenceLength];
-        var labels = new long[indices.Count, sequenceLength];
-        var weights = new float[indices.Count, sequenceLength];
-        var attention = new bool[indices.Count, sequenceLength];
-        var candidateMasks = new List<IReadOnlyList<long[]?>>(indices.Count);
+        var rows = placements.Max(placement => placement.Row) + 1;
+        var sequenceLength = placements.Max(placement => placement.Offset + placement.Length);
+        var tokens = new long[rows, sequenceLength];
+        var labels = new long[rows, sequenceLength];
+        var weights = new float[rows, sequenceLength];
+        var attention = new bool[rows, sequenceLength];
+        var masks = Enumerable.Range(0, rows).Select(_ => new long[]?[sequenceLength]).ToArray();
+        for (var row = 0; row < rows; ++row) {
+            for (var position = 0; position < sequenceLength; ++position) {
+                tokens[row, position] = padTokenId;
+                labels[row, position] = -100;
+            }
+        }
 
-        for (var row = 0; row < indices.Count; ++row) {
-            var sampleIndex = indices[row];
+        for (var order = 0; order < indices.Count; ++order) {
+            var sampleIndex = indices[order];
             var sample = samples[sampleIndex];
+            var (row, offset, _) = placements[order];
             var includedPositions = includedLossPositions?[sampleIndex];
             if (includedPositions is not null && includedPositions.Length != sample.Tokens.Length)
                 throw new ArgumentException(
                     "loss position mask must match the sample token count",
                     nameof(includedLossPositions));
-            var masks = new long[]?[sequenceLength];
-            for (var position = 0; position < sequenceLength; ++position) {
-                tokens[row, position] = padTokenId;
-                labels[row, position] = -100;
-                if (position >= sample.Tokens.Length)
+            for (var position = 0; position < sample.Tokens.Length; ++position) {
+                var column = offset + position;
+                tokens[row, column] = sample.Tokens[position];
+                attention[row, column] = sample.AttentionMask[position];
+                if (position == 0)
                     continue;
-                tokens[row, position] = sample.Tokens[position];
-                labels[row, position] = sample.Labels[position];
-                weights[row, position] = includedPositions is null || includedPositions[position]
+                labels[row, column] = sample.Labels[position];
+                weights[row, column] = includedPositions is null || includedPositions[position]
                     ? sample.LossWeights[position]
                     : 0;
-                attention[row, position] = sample.AttentionMask[position];
-                masks[position] = sample.CandidateMasks[position];
+                masks[row][column] = sample.CandidateMasks[position];
             }
-            candidateMasks.Add(masks);
         }
 
         return new TrainingBatch {
@@ -127,7 +199,8 @@ public static class Dataset {
             Labels = torch.tensor(labels, dtype: ScalarType.Int64),
             LossWeights = torch.tensor(weights, dtype: ScalarType.Float32),
             AttentionMask = torch.tensor(attention, dtype: ScalarType.Bool),
-            CandidateMasks = candidateMasks
+            CandidateMasks = masks,
+            Placements = placements
         };
     }
 

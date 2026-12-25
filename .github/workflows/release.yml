@@ -123,7 +123,7 @@ jobs:
           $manifest = [ordered]@{
             schema = 1
             version = $env:RELEASE_VERSION
-            trainerApi = 1
+            trainerApi = 3
             commit = '${{ github.sha }}'
             rid = $env:TARGET_RID
             backend = $env:TORCH_BACKEND
@@ -266,7 +266,7 @@ jobs:
             --arg publishedAt "$(TZ=Asia/Taipei date +'%Y-%m-%dT%H:%M:%S%:z')" \
             --argjson installer "$installer" \
             --argjson assets "$assets" \
-            '{schema: 1, version: $version, trainerApi: 1, commit: $commit, publishedAt: $publishedAt, installer: $installer, assets: $assets}' \
+            '{schema: 1, version: $version, trainerApi: 3, commit: $commit, publishedAt: $publishedAt, installer: $installer, assets: $assets}' \
             > latest.json
 
       - name: Create immutable release
